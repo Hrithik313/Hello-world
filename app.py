@@ -117,37 +117,55 @@ def get_data():
 df, deposits, sessions, trades, instruments = get_data()
 llm_copilot.configure_data(df, deposits, trades, sessions)
 
-# ---- Gemini setup (sidebar) --------------------------------------------
+# ---- LLM provider setup (sidebar) ---------------------------------------
 with st.sidebar:
-    st.markdown("### Copilot (Gemini) settings")
-    default_key = os.environ.get("GEMINI_API_KEY", "")
-    gemini_key = st.text_input("Gemini API key", value=default_key, type="password",
-                                help="Only kept in this browser session's memory. Never written to disk "
-                                     "or the repo. Get a key at https://aistudio.google.com/apikey")
-    gemini_model = st.text_input("Model", value="gemini-3.6-flash")
-    if gemini_key:
-        st.success("LLM Copilot active (Gemini function calling).")
+    st.markdown("### Copilot (LLM) settings")
+    provider = st.selectbox("Provider", ["Gemini", "Qwen (DashScope)"], index=0)
+
+    if provider == "Gemini":
+        default_key = os.environ.get("GEMINI_API_KEY", "")
+        api_key = st.text_input("Gemini API key", value=default_key, type="password",
+                                 help="Only kept in this browser session's memory. Never written to disk "
+                                      "or the repo. Get a key at https://aistudio.google.com/apikey")
+        model_name = st.text_input("Model", value="gemini-3.6-flash")
+        region = None
+    else:
+        default_key = os.environ.get("DASHSCOPE_API_KEY", "")
+        api_key = st.text_input("Qwen (DashScope) API key", value=default_key, type="password",
+                                 help="Only kept in this browser session's memory. Never written to disk "
+                                      "or the repo. Get a key from the Alibaba Cloud Model Studio console.")
+        model_name = st.text_input("Model", value="qwen-plus")
+        region = st.radio("Endpoint region", ["International", "China"], horizontal=True)
+
+    if api_key:
+        st.success(f"LLM Copilot active ({provider}).")
     else:
         st.warning("No API key set — Copilot will use the deterministic rule-based fallback "
                     "(still grounded in real data, just less flexible with phrasing).")
 
 def get_chat():
-    if not gemini_key:
+    if not api_key:
         return None
-    key_sig = (gemini_key, gemini_model)
-    if st.session_state.get("_gemini_sig") != key_sig:
+    key_sig = (provider, api_key, model_name, region)
+    if st.session_state.get("_llm_sig") != key_sig:
         try:
-            client = llm_copilot.build_client(gemini_key)
+            if provider == "Gemini":
+                client = llm_copilot.build_gemini_client(api_key)
+                chat = llm_copilot.create_gemini_chat(client, model_name)
+            else:
+                base_url = llm_copilot.DASHSCOPE_CN_URL if region == "China" else llm_copilot.DASHSCOPE_INTL_URL
+                client = llm_copilot.build_openai_compatible_client(api_key, base_url)
+                chat = llm_copilot.OpenAICompatChat(client, model_name)
             # Keep a reference to the client alive in session_state for as long as the chat
-            # is used - otherwise it gets garbage-collected and its HTTP transport closes,
-            # breaking every send_message() after the first.
-            st.session_state["_gemini_client"] = client
-            st.session_state["_gemini_chat"] = llm_copilot.create_chat(client, gemini_model)
-            st.session_state["_gemini_sig"] = key_sig
+            # is used - otherwise (Gemini especially) it can get garbage-collected and its
+            # HTTP transport closes, breaking every send_message() after the first.
+            st.session_state["_llm_client"] = client
+            st.session_state["_llm_chat"] = chat
+            st.session_state["_llm_sig"] = key_sig
         except Exception as e:
-            st.session_state["_gemini_chat"] = None
-            st.session_state["_gemini_error"] = str(e)
-    return st.session_state.get("_gemini_chat")
+            st.session_state["_llm_chat"] = None
+            st.session_state["_llm_error"] = str(e)
+    return st.session_state.get("_llm_chat")
 
 def ask_copilot(prompt_text, selected_client_id, am_filter):
     chat = get_chat()
@@ -157,7 +175,7 @@ def ask_copilot(prompt_text, selected_client_id, am_filter):
         except Exception as e:
             fallback_text, table = answer(prompt_text, df, deposits, trades, sessions,
                                            selected_client_id=selected_client_id, am_filter=am_filter)
-            return f"_(Gemini call failed: {e}. Falling back to rule-based answer.)_\n\n{fallback_text}", table
+            return f"_({provider} call failed: {e}. Falling back to rule-based answer.)_\n\n{fallback_text}", table
     return answer(prompt_text, df, deposits, trades, sessions,
                   selected_client_id=selected_client_id, am_filter=am_filter)
 

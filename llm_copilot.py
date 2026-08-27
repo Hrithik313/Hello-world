@@ -261,11 +261,11 @@ Hard rules:
 """
 
 
-def build_client(api_key: str) -> genai.Client:
+def build_gemini_client(api_key: str) -> genai.Client:
     return genai.Client(api_key=api_key)
 
 
-def create_chat(client: genai.Client, model_name: str = "gemini-3.6-flash"):
+def create_gemini_chat(client: genai.Client, model_name: str = "gemini-3.6-flash"):
     config = types.GenerateContentConfig(
         tools=TOOLS,
         system_instruction=SYSTEM_INSTRUCTION,
@@ -274,6 +274,171 @@ def create_chat(client: genai.Client, model_name: str = "gemini-3.6-flash"):
     return client.chats.create(model=model_name, config=config)
 
 
+# ---- Qwen / any OpenAI-tool-calling-compatible endpoint ----------------
+# Gemini's SDK auto-generates tool schemas from the plain Python functions above
+# and runs the call loop internally. The OpenAI-style "tools" API (which Qwen /
+# DashScope speaks) needs both done by hand: explicit JSON Schema per function,
+# and a manual loop that executes each requested tool call and feeds the result
+# back until the model returns a plain-text answer.
+
+TOOL_SCHEMAS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "get_priority_counts",
+            "description": "Count clients in each priority category (HIGH_PRIORITY, REVIEW, "
+                            "OPPORTUNITY, MONITOR).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "account_manager": {
+                        "type": "string",
+                        "description": "Optional account manager id, e.g. 'AM_007', to restrict "
+                                        "the count to that AM's clients. Empty string for all clients.",
+                    }
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_clients",
+            "description": "List clients matching filters, most relevant first. Main lookup tool - "
+                            "use for any request to see/rank/filter multiple clients (top deposits, "
+                            "no AM, activity decline, dormant, repeated declines, etc).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "category": {
+                        "type": "string",
+                        "description": "Optional priority bucket: HIGH_PRIORITY, REVIEW, OPPORTUNITY, "
+                                        "MONITOR, or empty string for any.",
+                    },
+                    "signal": {
+                        "type": "string",
+                        "description": f"Optional attention signal filter, one of {SIGNAL_CODES}, "
+                                        "or empty string for none.",
+                    },
+                    "account_manager": {
+                        "type": "string",
+                        "description": "Optional AM id, e.g. 'AM_007'. Empty string for all clients.",
+                    },
+                    "sort_by": {
+                        "type": "string",
+                        "description": "One of total_deposits, total_trades, total_volume, "
+                                        "days_since_trade, sessions_last_30, declined_count.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Max clients to return (default 15, keep small and readable).",
+                    },
+                },
+                "required": [],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_client_profile",
+            "description": "Full profile for one client: overview, funding, trading, engagement, and "
+                            "exactly why they were (or weren't) surfaced, including thresholds used. "
+                            "Use before explaining 'why' a client is high priority, or before a brief.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "client_id": {"type": "integer", "description": "The client's numeric ID, e.g. 100123."},
+                },
+                "required": ["client_id"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_client_evidence_records",
+            "description": "Underlying raw deposit/trade/session records for one client, to cite as "
+                            "evidence. Use when asked to 'show the evidence' or 'show the records'.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "client_id": {"type": "integer", "description": "The client's numeric ID, e.g. 100123."},
+                    "kind": {"type": "string", "description": "'deposits', 'trades', 'sessions', or 'all'."},
+                    "limit": {"type": "integer", "description": "Max records per category (default 5)."},
+                },
+                "required": ["client_id"],
+            },
+        },
+    },
+]
+
+TOOL_FUNCS = {
+    "get_priority_counts": get_priority_counts,
+    "list_clients": list_clients,
+    "get_client_profile": get_client_profile,
+    "get_client_evidence_records": get_client_evidence_records,
+}
+
+DASHSCOPE_INTL_URL = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
+DASHSCOPE_CN_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
+
+
+def build_openai_compatible_client(api_key: str, base_url: str):
+    from openai import OpenAI
+    return OpenAI(api_key=api_key, base_url=base_url)
+
+
+class OpenAICompatChat:
+    """Minimal multi-turn tool-calling chat for any OpenAI-tools-API-compatible endpoint
+    (Qwen via DashScope, OpenRouter, etc). Mirrors the Gemini chat's send_message(text)->text
+    shape so app.py can treat both providers the same way."""
+
+    def __init__(self, client, model: str):
+        self.client = client
+        self.model = model
+        self.messages = [{"role": "system", "content": SYSTEM_INSTRUCTION}]
+
+    def send_message(self, text: str) -> str:
+        import json
+        self.messages.append({"role": "user", "content": text})
+        for _ in range(6):  # hard cap on tool-call round-trips per turn
+            resp = self.client.chat.completions.create(
+                model=self.model,
+                messages=self.messages,
+                tools=TOOL_SCHEMAS,
+                tool_choice="auto",
+                temperature=0.2,
+            )
+            msg = resp.choices[0].message
+            tool_calls = getattr(msg, "tool_calls", None)
+            if tool_calls:
+                self.messages.append({
+                    "role": "assistant",
+                    "content": msg.content or "",
+                    "tool_calls": [tc.model_dump() for tc in tool_calls],
+                })
+                for tc in tool_calls:
+                    fn = TOOL_FUNCS.get(tc.function.name)
+                    try:
+                        args = json.loads(tc.function.arguments or "{}")
+                    except json.JSONDecodeError:
+                        args = {}
+                    result = fn(**args) if fn else {"error": f"Unknown tool {tc.function.name}"}
+                    self.messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": json.dumps(result, default=str),
+                    })
+                continue
+            self.messages.append({"role": "assistant", "content": msg.content or ""})
+            return msg.content or "I don't have enough data to determine that."
+        return "I couldn't finish that request (too many tool calls in a row)."
+
+
 def ask(chat, message: str) -> str:
+    if isinstance(chat, OpenAICompatChat):
+        return chat.send_message(message)
     response = chat.send_message(message)
     return response.text or "I don't have enough data to determine that."
