@@ -265,7 +265,7 @@ def build_client(api_key: str) -> genai.Client:
     return genai.Client(api_key=api_key)
 
 
-def create_chat(client: genai.Client, model_name: str = "gemini-2.5-flash"):
+def create_chat(client: genai.Client, model_name: str = "gemini-3.6-flash"):
     config = types.GenerateContentConfig(
         tools=TOOLS,
         system_instruction=SYSTEM_INSTRUCTION,

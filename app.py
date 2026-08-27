@@ -39,7 +39,7 @@ with st.sidebar:
     gemini_key = st.text_input("Gemini API key", value=default_key, type="password",
                                 help="Only kept in this browser session's memory. Never written to disk "
                                      "or the repo. Get a key at https://aistudio.google.com/apikey")
-    gemini_model = st.text_input("Model", value="gemini-2.5-flash")
+    gemini_model = st.text_input("Model", value="gemini-3.6-flash")
     if gemini_key:
         st.success("LLM Copilot active (Gemini function calling).")
     else:
