@@ -53,6 +53,10 @@ def get_chat():
     if st.session_state.get("_gemini_sig") != key_sig:
         try:
             client = llm_copilot.build_client(gemini_key)
+            # Keep a reference to the client alive in session_state for as long as the chat
+            # is used - otherwise it gets garbage-collected and its HTTP transport closes,
+            # breaking every send_message() after the first.
+            st.session_state["_gemini_client"] = client
             st.session_state["_gemini_chat"] = llm_copilot.create_chat(client, gemini_model)
             st.session_state["_gemini_sig"] = key_sig
         except Exception as e:
