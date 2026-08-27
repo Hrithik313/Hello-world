@@ -1,7 +1,9 @@
+import os
 import streamlit as st
 import pandas as pd
 from engine import build_client_features, load_data, CATEGORY_LABEL, AS_OF_DATE
 from copilot import answer, explain_why, evidence_for, generate_brief, fmt_money, fmt_date
+import llm_copilot
 
 st.set_page_config(page_title="AI Account Manager Copilot", layout="wide")
 
@@ -28,6 +30,47 @@ def get_data():
     return df, deposits, sessions, trades, instruments
 
 df, deposits, sessions, trades, instruments = get_data()
+llm_copilot.configure_data(df, deposits, trades, sessions)
+
+# ---- Gemini setup (sidebar) --------------------------------------------
+with st.sidebar:
+    st.markdown("### Copilot (Gemini) settings")
+    default_key = os.environ.get("GEMINI_API_KEY", "")
+    gemini_key = st.text_input("Gemini API key", value=default_key, type="password",
+                                help="Only kept in this browser session's memory. Never written to disk "
+                                     "or the repo. Get a key at https://aistudio.google.com/apikey")
+    gemini_model = st.text_input("Model", value="gemini-2.5-flash")
+    if gemini_key:
+        st.success("LLM Copilot active (Gemini function calling).")
+    else:
+        st.warning("No API key set — Copilot will use the deterministic rule-based fallback "
+                    "(still grounded in real data, just less flexible with phrasing).")
+
+def get_chat():
+    if not gemini_key:
+        return None
+    key_sig = (gemini_key, gemini_model)
+    if st.session_state.get("_gemini_sig") != key_sig:
+        try:
+            client = llm_copilot.build_client(gemini_key)
+            st.session_state["_gemini_chat"] = llm_copilot.create_chat(client, gemini_model)
+            st.session_state["_gemini_sig"] = key_sig
+        except Exception as e:
+            st.session_state["_gemini_chat"] = None
+            st.session_state["_gemini_error"] = str(e)
+    return st.session_state.get("_gemini_chat")
+
+def ask_copilot(prompt_text, selected_client_id, am_filter):
+    chat = get_chat()
+    if chat is not None:
+        try:
+            return llm_copilot.ask(chat, prompt_text), None
+        except Exception as e:
+            fallback_text, table = answer(prompt_text, df, deposits, trades, sessions,
+                                           selected_client_id=selected_client_id, am_filter=am_filter)
+            return f"_(Gemini call failed: {e}. Falling back to rule-based answer.)_\n\n{fallback_text}", table
+    return answer(prompt_text, df, deposits, trades, sessions,
+                  selected_client_id=selected_client_id, am_filter=am_filter)
 
 st.markdown('<p class="big-header">CAPITAL.COM &nbsp;|&nbsp; AI Account Manager Copilot</p>', unsafe_allow_html=True)
 st.markdown(f'<p class="sub-header">Data as-of {AS_OF_DATE.date()} (reference date chosen from the latest reliable '
@@ -140,10 +183,16 @@ with right:
         b1, b2 = st.columns(2)
         with b1:
             if st.button("PREPARE BRIEF", key=f"brief_{cid}"):
-                st.session_state.chat_history.append(("assistant", generate_brief(row)))
+                st.session_state.chat_history.append(("user", f"Prepare a 30-second brief for client {cid}."))
+                text, table = ask_copilot(f"Prepare a 30-second brief for client {cid}.", cid, selected_am)
+                st.session_state.chat_history.append(("assistant", text))
+                st.rerun()
         with b2:
             if st.button("WHY?", key=f"why_{cid}"):
-                st.session_state.chat_history.append(("assistant", explain_why(row)))
+                st.session_state.chat_history.append(("user", f"Why is client {cid} high priority?"))
+                text, table = ask_copilot(f"Why is client {cid} classified as {row['priority_category']}?", cid, selected_am)
+                st.session_state.chat_history.append(("assistant", text))
+                st.rerun()
 
 st.divider()
 st.subheader("Copilot")
@@ -161,9 +210,7 @@ for role, msg in st.session_state.chat_history[-12:]:
 prompt = st.chat_input("Ask the Copilot...")
 if prompt:
     st.session_state.chat_history.append(("user", prompt))
-    text, table = answer(prompt, df, deposits, trades, sessions,
-                          selected_client_id=st.session_state.selected_client,
-                          am_filter=selected_am)
+    text, table = ask_copilot(prompt, st.session_state.selected_client, selected_am)
     st.session_state.chat_history.append(("assistant", text))
     if table is not None:
         st.session_state.chat_history.append(("assistant", table))
