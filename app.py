@@ -1,11 +1,13 @@
 import os
+import base64
+from pathlib import Path
 import streamlit as st
 import pandas as pd
 from engine import build_client_features, load_data, CATEGORY_LABEL, AS_OF_DATE
 from copilot import answer, explain_why, evidence_for, generate_brief, fmt_money, fmt_date
 import llm_copilot
 
-st.set_page_config(page_title="AI Account Manager Copilot", layout="wide")
+st.set_page_config(page_title="AI Account Manager Copilot", layout="wide", page_icon="\U0001F7E0")
 
 CATEGORY_COLOR = {
     "HIGH_PRIORITY": "#e03131",
@@ -14,11 +16,94 @@ CATEGORY_COLOR = {
     "MONITOR": "#2f9e44",
 }
 
+def _logo_html():
+    """Embed the real Capital.com logo if assets/capital_logo.* exists, else fall back
+    to a styled text wordmark matching the brand (white text, amber dot)."""
+    for ext in ("png", "jpg", "jpeg", "webp"):
+        p = Path(f"assets/capital_logo.{ext}")
+        if p.exists():
+            b64 = base64.b64encode(p.read_bytes()).decode()
+            mime = "jpeg" if ext == "jpg" else ext
+            return f'<img src="data:image/{mime};base64,{b64}" alt="Capital.com" class="brand-logo">'
+    return '<span class="wordmark">capital<span class="wordmark-dot">&nbsp;·&nbsp;</span>com</span>'
+
 st.markdown("""
 <style>
-.big-header {font-size: 1.7rem; font-weight: 700; margin-bottom:0;}
-.sub-header {color: #888; margin-top:0; font-size:0.95rem;}
-.client-card {border:1px solid #333; border-radius:10px; padding:10px 14px; margin-bottom:8px;}
+/* ---- dark glassmorphic base ------------------------------------------ */
+[data-testid="stAppViewContainer"] {
+    background:
+        radial-gradient(ellipse 900px 500px at 85% 100%, rgba(240,135,44,0.22) 0%, rgba(240,135,44,0) 60%),
+        radial-gradient(ellipse 700px 500px at 0% 100%, rgba(240,135,44,0.10) 0%, rgba(240,135,44,0) 55%),
+        linear-gradient(180deg, #060606 0%, #0a0a0b 55%, #13100c 100%);
+    background-attachment: fixed;
+}
+[data-testid="stHeader"] { background: transparent; }
+
+[data-testid="stSidebar"] {
+    background: rgba(18,18,20,0.55);
+    backdrop-filter: blur(20px);
+    -webkit-backdrop-filter: blur(20px);
+    border-right: 1px solid rgba(255,255,255,0.08);
+}
+
+/* ---- hero / brand header ---------------------------------------------- */
+.hero-card {
+    background: linear-gradient(135deg, rgba(255,255,255,0.07), rgba(255,255,255,0.02));
+    backdrop-filter: blur(24px);
+    -webkit-backdrop-filter: blur(24px);
+    border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 20px;
+    padding: 26px 32px;
+    margin-bottom: 18px;
+    box-shadow: 0 8px 32px rgba(0,0,0,0.4);
+}
+.brand-logo { height: 34px; display:block; margin-bottom: 10px; }
+.wordmark { font-size: 1.7rem; font-weight: 800; color: #ffffff; letter-spacing: -0.01em; display:block; margin-bottom: 6px; }
+.wordmark-dot { color: #f0872c; }
+.hero-title { font-size: 1.15rem; font-weight: 700; color: #f2f2f2; letter-spacing: 0.02em; margin-bottom: 6px; }
+.hero-sub { color: #a8a8ad; font-size: 0.9rem; line-height: 1.4; }
+
+/* ---- glass summary tiles ---------------------------------------------- */
+.summary-tile {
+    background: rgba(255,255,255,0.05);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border: 1px solid rgba(255,255,255,0.10);
+    border-radius: 14px;
+    padding: 14px;
+    text-align: center;
+    box-shadow: 0 4px 20px rgba(0,0,0,0.25);
+}
+
+/* ---- client cards: Streamlit only adds data-test-wrap on border=True containers */
+[data-testid="stVerticalBlock"][data-test-wrap] {
+    background: rgba(255,255,255,0.045) !important;
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    border: 1px solid rgba(255,255,255,0.10) !important;
+    border-radius: 16px !important;
+    box-shadow: 0 4px 24px rgba(0,0,0,0.3);
+    transition: border-color 0.2s ease;
+}
+[data-testid="stVerticalBlock"][data-test-wrap]:hover { border-color: rgba(240,135,44,0.45) !important; }
+
+/* ---- buttons, chat, pills ---------------------------------------------- */
+.stButton>button {
+    background: rgba(255,255,255,0.06);
+    border: 1px solid rgba(255,255,255,0.16);
+    backdrop-filter: blur(8px);
+    border-radius: 10px;
+}
+.stButton>button:hover { border-color: #f0872c; color: #f0872c; }
+
+[data-testid="stChatMessage"] {
+    background: rgba(255,255,255,0.04);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 14px;
+}
+
 .pill {display:inline-block; padding:2px 10px; border-radius:12px; color:white; font-weight:600; font-size:0.8rem;}
 </style>
 """, unsafe_allow_html=True)
@@ -76,11 +161,15 @@ def ask_copilot(prompt_text, selected_client_id, am_filter):
     return answer(prompt_text, df, deposits, trades, sessions,
                   selected_client_id=selected_client_id, am_filter=am_filter)
 
-st.markdown('<p class="big-header">CAPITAL.COM &nbsp;|&nbsp; AI Account Manager Copilot</p>', unsafe_allow_html=True)
-st.markdown(f'<p class="sub-header">Data as-of {AS_OF_DATE.date()} (reference date chosen from the latest reliable '
-            f'session log data; deposit/trade records after this date are excluded from recency calculations, but '
-            f'included in lifetime totals). {len(df)} clients tracked — this is the attention problem.</p>',
-            unsafe_allow_html=True)
+st.markdown(f"""
+<div class="hero-card">
+    {_logo_html()}
+    <div class="hero-title">AI ACCOUNT MANAGER COPILOT</div>
+    <div class="hero-sub">Data as-of {AS_OF_DATE.date()} (reference date chosen from the latest reliable session
+    log data; deposit/trade records after this date are excluded from recency calculations, but included in
+    lifetime totals). {len(df)} clients tracked — this is the attention problem.</div>
+</div>
+""", unsafe_allow_html=True)
 
 if "selected_client" not in st.session_state:
     st.session_state.selected_client = None
@@ -105,9 +194,9 @@ if "category_filter" not in st.session_state:
 for col, cat in zip(cols, cat_order):
     with col:
         n = int(counts.get(cat, 0))
-        st.markdown(f"""<div style="border:1px solid {CATEGORY_COLOR[cat]}; border-radius:10px; padding:10px; text-align:center;">
+        st.markdown(f"""<div class="summary-tile" style="border-color:{CATEGORY_COLOR[cat]}55;">
         <div style="font-size:1.6rem;font-weight:700;color:{CATEGORY_COLOR[cat]};">{n}</div>
-        <div style="font-size:0.85rem;">{CATEGORY_LABEL[cat]}</div>
+        <div style="font-size:0.85rem;color:#d0d0d5;">{CATEGORY_LABEL[cat]}</div>
         </div>""", unsafe_allow_html=True)
 
 cat_filter = st.radio("Filter queue:", ["All"] + cat_order, horizontal=True, index=0,
